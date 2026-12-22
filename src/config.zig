@@ -115,6 +115,12 @@ pub const Config = struct {
     bash_timeout_ms: u32 = 120_000,
     codemode_mem_mb: u32 = 64,
     codemode_ms: u32 = 60_000,
+    /// Declare only the `codemode` tool to the model (issue #41); inner calls stay unchanged.
+    codemode_only: bool = false,
+    /// Include the built-in coding-agent preamble in the system prompt.
+    preamble: bool = true,
+    /// Prefetch MCP catalogs so MCP tools work on turn 1 without tool_search.
+    mcp_eager: bool = false,
     plugin_mem_mb: u32 = 128,
     plugin_files: std.ArrayList([]const u8) = .empty,
     no_plugins: bool = false,
@@ -436,6 +442,21 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
         else => return diag.set("subagents must be true, false or \"explicit\"", .{}),
     };
     if (json.get(v, "auto_update") != null) cfg.auto_update = json.boolean(v, "auto_update");
+    if (json.get(v, "codemode_only")) |x| switch (x) {
+        .bool => |on| cfg.codemode_only = on,
+        else => return diag.set("codemode_only must be true or false", .{}),
+    };
+    if (json.get(v, "preamble")) |x| switch (x) {
+        .bool => |on| cfg.preamble = on,
+        else => return diag.set("preamble must be true or false", .{}),
+    };
+    if (json.get(v, "mcp")) |mv| {
+        if (mv != .object) return diag.set("mcp must be an object", .{});
+        if (json.get(mv, "eager")) |x| switch (x) {
+            .bool => |on| cfg.mcp_eager = on,
+            else => return diag.set("mcp.eager must be true or false", .{}),
+        };
+    }
     if (json.get(v, "titles")) |tv| switch (tv) {
         .bool => |on| cfg.titles = on,
         .string => |str| {
@@ -665,6 +686,13 @@ test applyJson {
     try std.testing.expectEqual(@as(u32, 5), cfg.max_steps);
     try std.testing.expectEqual(@as(u32, 1000), cfg.codemode_ms);
     try std.testing.expectEqual(@as(usize, 1), cfg.write_roots.items.len);
+    // opt-in surface switches default off/on and parse strictly
+    try std.testing.expect(!cfg.codemode_only and cfg.preamble and !cfg.mcp_eager);
+    try applyJson(&cfg, a, try json.parse(a, "{\"codemode_only\":true,\"preamble\":false,\"mcp\":{\"eager\":true}}"), &diag);
+    try std.testing.expect(cfg.codemode_only and !cfg.preamble and cfg.mcp_eager);
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"codemode_only\":\"yes\"}"), &diag));
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"preamble\":1}"), &diag));
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"mcp\":{\"eager\":\"on\"}}"), &diag));
     try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"sandbox\":\"maybe\"}"), &diag));
     try std.testing.expectEqualStrings("unknown sandbox mode \"maybe\"", diag.message());
 }

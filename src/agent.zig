@@ -715,11 +715,17 @@ pub fn systemPrompt(k: *Kernel, a: Allocator, s_in: *Scope) Allocator.Error![]co
 }
 
 fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
-    try w.writeAll(if (s.isRoot()) base_prompt else subagent_prompt);
+    // preamble=false drops the coding-agent base prompt and the tool-use
+    // hints; the sub-agent prompt, taint policy and profile stay.
+    if (s.isRoot()) {
+        if (k.cfg.preamble) try w.writeAll(base_prompt);
+    } else try w.writeAll(subagent_prompt);
     try w.writeAll("\n\n" ++ gate.taint_policy);
-    try w.writeAll("\n\nUse grep/glob to search (respects .gitignore and permissions); bash for builds, tests, git.");
-    if (k.ext != null) {
-        try w.writeAll(" Call tool_search to load more tools (web, plugin, MCP; callable next turn). Use codemode to chain calls, loop, or filter output in one step.");
+    if (k.cfg.preamble) {
+        try w.writeAll("\n\nUse grep/glob to search (respects .gitignore and permissions); bash for builds, tests, git.");
+        if (k.ext != null) {
+            try w.writeAll(" Call tool_search to load more tools (web, plugin, MCP; callable next turn). Use codemode to chain calls, loop, or filter output in one step.");
+        }
     }
     // The date is the session's start date, not today's: the system prompt
     // sits at the front of the cached prefix and must not change mid-session.
@@ -788,6 +794,14 @@ pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) All
     if (k.ext) |e| {
         e.vtable.extra_tools(e.ptr, a, path, .of(s), &list);
     } else for (dispatch.deferred_core) |d| try json.push(&list, json.parse(a, d.schema) catch return error.OutOfMemory);
+    // codemode_only: the model sees only `codemode`; every other tool stays
+    // callable inside scripts. Without the plane there is no codemode entry,
+    // so fall back to the normal list.
+    if (k.cfg.codemode_only and k.ext != null) {
+        var only = json.emptyArray(a);
+        for (json.items(list)) |t| if (std.mem.eql(u8, json.str(t, "name"), "codemode")) try json.push(&only, t);
+        return only;
+    }
     if (ps != s or s.isRoot()) return list;
     var out = json.emptyArray(a);
     for (json.items(list)) |t| {

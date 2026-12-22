@@ -13,6 +13,7 @@ const dispatch = @import("dispatch.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
+const plane = @import("plane/plane.zig");
 
 const TestKernel = struct {
     threaded: Io.Threaded,
@@ -157,6 +158,111 @@ test "scope policy only narrows" {
     defer ro.release();
     const v = try @import("gate.zig").check(k, t.a(), ro, .write, "write", try json.parse(t.a(), "{\"path\":\"x.txt\"}"));
     try testing.expectEqual(@import("gate.zig").Decision.deny, v.decision);
+}
+
+test "preamble=false leaves profile instructions and env" {
+    var t: TestKernel = undefined;
+    try t.init("", .{});
+    defer t.deinit();
+    const k = t.k;
+    var diag: Kernel.Diagnostic = .{};
+    try plane.start(k, &diag);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope = try Scope.create(k, .{ .sid = "s_root", .instructions = "PROFILE CHARTER" });
+    defer scope.release();
+    const full = try agent.systemPrompt(k, a, scope);
+    try testing.expect(std.mem.find(u8, full, "You are oi, a coding agent") != null);
+    try testing.expect(std.mem.find(u8, full, "Use grep/glob") != null);
+    try testing.expect(std.mem.find(u8, full, "Call tool_search") != null);
+    k.cfg.preamble = false;
+    const lean = try agent.systemPrompt(k, a, scope);
+    try testing.expect(std.mem.find(u8, lean, "You are oi, a coding agent") == null);
+    try testing.expect(std.mem.find(u8, lean, "Use grep/glob") == null);
+    try testing.expect(std.mem.find(u8, lean, "Call tool_search") == null);
+    try testing.expect(std.mem.find(u8, lean, "PROFILE CHARTER") != null);
+    try testing.expect(std.mem.find(u8, lean, "<env>") != null);
+    try testing.expect(std.mem.find(u8, lean, "Tool results arrive wrapped") != null);
+}
+
+test "M3 surface evidence" {
+    var t: TestKernel = undefined;
+    try t.init("", .{});
+    defer t.deinit();
+    const k = t.k;
+    const io = t.threaded.io();
+    const fixture = try Io.Dir.cwd().realPathFileAlloc(io, "tests/fixtures/mcp_echo.py", testing.allocator);
+    defer testing.allocator.free(fixture);
+    try t.tmp.dir.createDirPath(io, ".oi");
+    const cfg_json = try std.fmt.allocPrint(testing.allocator, "{{\"servers\":{{\"echo\":{{\"command\":\"python3\",\"args\":[\"-I\",{f}]}}}}}}", .{json.fmtString(fixture)});
+    defer testing.allocator.free(cfg_json);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/mcp.json", .data = cfg_json });
+    if (std.c.getenv("PATH")) |p| try k.child_env.put("PATH", std.mem.span(p));
+    var diag: Kernel.Diagnostic = .{};
+    try plane.start(k, &diag);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    k.cfg.codemode_only = true;
+    const list = try agent.activeTools(k, a, k.base, &.{});
+    var names: std.ArrayList(u8) = .empty;
+    for (json.items(list), 0..) |x, i| {
+        if (i > 0) try names.append(a, ',');
+        try names.appendSlice(a, json.str(x, "name"));
+    }
+    std.debug.print("M3 evidence: codemode_only tools=[{s}]\n", .{names.items});
+    k.cfg.codemode_only = false;
+
+    const scope = try Scope.create(k, .{ .sid = "evidence", .instructions = "PROFILE CHARTER" });
+    defer scope.release();
+    k.cfg.preamble = false;
+    const prompt = try agent.systemPrompt(k, a, scope);
+    k.cfg.preamble = true;
+    std.debug.print("M3 evidence: preamble=false len={d} base={} grep={} profile={} env={} taint={}\n", .{
+        prompt.len,
+        std.mem.find(u8, prompt, "You are oi, a coding agent") != null,
+        std.mem.find(u8, prompt, "Use grep/glob") != null,
+        std.mem.find(u8, prompt, "PROFILE CHARTER") != null,
+        std.mem.find(u8, prompt, "<env>") != null,
+        std.mem.find(u8, prompt, "Tool results arrive wrapped") != null,
+    });
+
+    k.cfg.mode = .yolo;
+    k.cfg.mcp_eager = true;
+    const sid = try k.newSession(a);
+    const CatDone = struct {
+        done: bool = false,
+        fn f(g: *@This(), _: *Kernel, _: Kernel.Result) void {
+            g.done = true;
+        }
+    };
+    var cat: CatDone = .{};
+    const p = plane.of(k).?;
+    p.mcp.ensureCatalogs(k, .{ .sid = sid, .cwd = k.cfg.cwd }, .init(&cat, CatDone.f));
+    try testing.expect(k.pumpUntil(&cat.done));
+    const list2 = try agent.activeTools(k, a, k.base, &.{});
+    var declared = false;
+    for (json.items(list2)) |x| if (std.mem.eql(u8, json.str(x, "name"), "mcp__echo__echo")) {
+        declared = true;
+    };
+    const Cap = struct {
+        done: bool = false,
+        buf: [1024]u8 = undefined,
+        len: usize = 0,
+        fn f(c: *@This(), _: *Kernel, r: Kernel.Result) void {
+            c.len = @min(r.text.len, c.buf.len);
+            @memcpy(c.buf[0..c.len], r.text[0..c.len]);
+            c.done = true;
+        }
+    };
+    var cap: Cap = .{};
+    const code = "{\"code\":\"const r = await tools.call('mcp__echo__echo', {msg: 'evidence'}); return r\"}";
+    dispatch.start(k, .{ .scope = k.base }, "codemode", try json.parse(a, code), .init(&cap, Cap.f));
+    try testing.expect(k.pumpUntil(&cap.done));
+    const call_ok = std.mem.find(u8, cap.buf[0..cap.len], "echo: evidence") != null;
+    std.debug.print("M3 evidence: mcp.eager declared={} call={}\n", .{ declared, call_ok });
 }
 
 test "auto mode sends risky calls to the reviewer" {

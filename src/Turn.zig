@@ -42,6 +42,7 @@ const title = @import("title.zig");
 const context = @import("context.zig");
 const config = @import("config.zig");
 const gate = @import("gate.zig");
+const plane = @import("plane/plane.zig");
 const TurnResult = agent.TurnResult;
 
 k: *Kernel,
@@ -224,6 +225,18 @@ fn begin(t: *Turn, k: *Kernel, _: Kernel.Result) void {
 
 /// session_start hooks, once per session and process (root agents).
 fn sessionStart(t: *Turn) void {
+    const k = t.k;
+    const s = t.scope;
+    if (s.isRoot() and k.cfg.mcp_eager and plane.prefetchCatalogs(k, .of(s), .init(t, catalogsPrefetched))) return;
+    t.sessionHooks();
+}
+
+fn catalogsPrefetched(t: *Turn, k: *Kernel, r: Kernel.Result) void {
+    if (!r.ok) k.noticeFor(t.scope, "MCP catalogs not prefetched: {s}", .{util.firstLine(r.text, 300)});
+    t.sessionHooks();
+}
+
+fn sessionHooks(t: *Turn) void {
     const k = t.k;
     const s = t.scope;
     if (!s.isRoot() or k.started.contains(s.sid) or !hooks.any(k, .session_start)) {

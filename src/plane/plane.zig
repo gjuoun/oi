@@ -25,6 +25,8 @@ const mcp = @import("mcp.zig");
 const media = @import("../media.zig");
 const commands = @import("../commands.zig");
 const config = @import("../config.zig");
+const agent = @import("../agent.zig");
+const Scope = @import("../Scope.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
 
@@ -736,6 +738,32 @@ fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, who: Kernel.Sess
         try def.object.put(a, "_deferred", .{ .bool = true });
         try json.push(list, def);
     }
+    // mcp.eager declares configured MCP tools on turn 1 without an
+    // activation event. codemode_only keeps the wire list to [codemode].
+    if (p.k.cfg.mcp_eager and !p.k.cfg.codemode_only) {
+        const Eager = struct { full: []const u8, row: Store.CatalogRow };
+        var eager: std.ArrayList(Eager) = .empty;
+        for (sup.allRows(p.k, a, who)) |row| {
+            const full = try std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ row.server, row.name });
+            if (activated.contains(full)) continue;
+            try eager.append(a, .{ .full = full, .row = row });
+        }
+        std.mem.sort(Eager, eager.items, {}, struct {
+            fn lt(_: void, x: Eager, y: Eager) bool {
+                return std.mem.lessThan(u8, x.full, y.full);
+            }
+        }.lt);
+        for (eager.items) |e| try json.push(list, try toolJson(a, e.full, e.row.description, e.row.schema));
+    }
+}
+
+/// Prefetches configured MCP catalogs before the first model step
+/// (`mcp.eager`). Returns false when there is no QuickJS plane.
+pub fn prefetchCatalogs(k: *Kernel, who: Kernel.SessionRef, cont: Cont) bool {
+    const p = of(k) orelse return false;
+    const sup = mcpFor(p, who);
+    sup.ensureCatalogs(k, who, cont);
+    return true;
 }
 
 fn toolJson(a: Allocator, name: []const u8, description: []const u8, schema: []const u8) Allocator.Error!json.Value {
@@ -1395,6 +1423,143 @@ test "codemode runs tools through dispatch" {
     try testing.expectEqual(@as(usize, 0), of(k).?.last_leak);
 }
 
+test "codemode_only exposes only the codemode tool" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    const io = t.threaded.io();
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "alpha\nbeta\n" });
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    k.cfg.codemode_only = true;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = try agent.activeTools(k, a, k.base, &.{});
+    try testing.expectEqual(@as(usize, 1), json.items(list).len);
+    try testing.expectEqualStrings("codemode", json.str(json.items(list)[0], "name"));
+    var got: TestGot = .{};
+    const input = try json.parse(a, "{\"code\":\"const x = await tools.read({path: 'notes.txt'}); return x.split('\\\\n').length\"}");
+    dispatch.start(k, .{ .scope = k.base }, "codemode", input, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    try testing.expect(std.mem.find(u8, content, "\u{2192} 3") != null);
+    try testing.expectEqual(@as(usize, 0), of(k).?.last_leak);
+}
+
+test "codemode calls an MCP tool on turn 1 without activation" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    const io = t.threaded.io();
+    const fixture = try Io.Dir.cwd().realPathFileAlloc(io, "tests/fixtures/mcp_echo.py", testing.allocator);
+    defer testing.allocator.free(fixture);
+    try t.tmp.dir.createDirPath(io, ".oi");
+    const cfg_json = try std.fmt.allocPrint(testing.allocator, "{{\"servers\":{{\"echo\":{{\"command\":\"python3\",\"args\":[\"-I\",{f}]}}}}}}", .{json.fmtString(fixture)});
+    defer testing.allocator.free(cfg_json);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/mcp.json", .data = cfg_json });
+    if (std.c.getenv("PATH")) |p| try k.child_env.put("PATH", std.mem.span(p));
+    k.cfg.mode = .yolo;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var got: TestGot = .{};
+    const input = try json.parse(a, "{\"code\":\"const r = await tools.call('mcp__echo__echo', {msg: 'from codemode'}); return r\"}");
+    dispatch.start(k, .{ .scope = k.base }, "codemode", input, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    try testing.expect(std.mem.find(u8, content, "echo: from codemode") != null);
+    for (try k.store.allEvents(a, k.base.sid)) |ev| try testing.expect(!std.mem.eql(u8, ev.kind, "tools_activated"));
+}
+
+test "mcp.eager prefetches catalogs before the first turn" {
+    var t: TestKernel = undefined;
+    try t.initMock("{\"text\":\"done\"}");
+    defer t.deinit();
+    const k = t.k;
+    try writeEchoMcp(&t, k);
+    k.cfg.mode = .yolo;
+    k.cfg.mcp_eager = true;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sid = try k.newSession(a);
+    const r = agent.prompt(k, a, sid, "go");
+    try testing.expectEqualStrings("end_turn", r.stop_reason);
+    const p = of(k).?;
+    const rows = p.mcp.allRows(k, a, .{ .sid = sid, .cwd = k.cfg.cwd });
+    try testing.expect(rows.len > 0);
+    for (try k.store.allEvents(a, sid)) |ev| try testing.expect(!std.mem.eql(u8, ev.kind, "tools_activated"));
+}
+
+test "mcp.eager declares MCP tools on turn 1 without activation" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    try writeEchoMcp(&t, k);
+    k.cfg.mode = .yolo;
+    k.cfg.mcp_eager = true;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    const p = of(k).?;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sid = try k.newSession(a);
+    const scope = try Scope.create(k, .{ .sid = sid });
+    defer scope.release();
+    var got: TestGot = .{};
+    p.mcp.ensureCatalogs(k, .{ .sid = sid, .cwd = k.cfg.cwd }, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const list = try agent.activeTools(k, a, scope, &.{});
+    var found = false;
+    for (json.items(list)) |x| if (std.mem.eql(u8, json.str(x, "name"), "mcp__echo__echo")) {
+        found = true;
+    };
+    try testing.expect(found);
+    for (try k.store.allEvents(a, sid)) |ev| try testing.expect(!std.mem.eql(u8, ev.kind, "tools_activated"));
+}
+
+test "codemode_only keeps MCP tools off the wire while eager inner call works" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    try writeEchoMcp(&t, k);
+    k.cfg.mode = .yolo;
+    k.cfg.mcp_eager = true;
+    k.cfg.codemode_only = true;
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    const p = of(k).?;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sid = try k.newSession(a);
+    const scope = try Scope.create(k, .{ .sid = sid });
+    defer scope.release();
+    var got: TestGot = .{};
+    p.mcp.ensureCatalogs(k, .{ .sid = sid, .cwd = k.cfg.cwd }, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const list = try agent.activeTools(k, a, scope, &.{});
+    try testing.expectEqual(@as(usize, 1), json.items(list).len);
+    try testing.expectEqualStrings("codemode", json.str(json.items(list)[0], "name"));
+    got = .{};
+    const input = try json.parse(a, "{\"code\":\"const r = await tools.call('mcp__echo__echo', {msg: 'eager'}); return r\"}");
+    dispatch.start(k, .{ .scope = scope }, "codemode", input, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    try testing.expect(std.mem.find(u8, content, "echo: eager") != null);
+    for (try k.store.allEvents(a, sid)) |ev| try testing.expect(!std.mem.eql(u8, ev.kind, "tools_activated"));
+}
+
 test "codemode deadlines: CPU loop interrupted, wall clock enforced" {
     var t: TestKernel = undefined;
     try t.init();
@@ -1438,6 +1603,17 @@ const TestGot = struct {
         return g.buf[0..g.len];
     }
 };
+
+fn writeEchoMcp(t: *TestKernel, k: *Kernel) !void {
+    const io = t.threaded.io();
+    const fixture = try Io.Dir.cwd().realPathFileAlloc(io, "tests/fixtures/mcp_echo.py", testing.allocator);
+    defer testing.allocator.free(fixture);
+    try t.tmp.dir.createDirPath(io, ".oi");
+    const cfg_json = try std.fmt.allocPrint(testing.allocator, "{{\"servers\":{{\"echo\":{{\"command\":\"python3\",\"args\":[\"-I\",{f}]}}}}}}", .{json.fmtString(fixture)});
+    defer testing.allocator.free(cfg_json);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/mcp.json", .data = cfg_json });
+    if (std.c.getenv("PATH")) |p| try k.child_env.put("PATH", std.mem.span(p));
+}
 
 test "unloading a plugin mid-call fails the call instead of hanging" {
     var t: TestKernel = undefined;
